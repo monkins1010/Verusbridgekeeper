@@ -9,6 +9,9 @@ const VDXFID_DAI_DSR_SUPPLY = "0x00000000000000000000000084206E821f7bB4c6F390299
 const VDXFID_TIMESTAMP = "0x0000000000000000000000007d6505549c434ef651d799ede5f0d3f698464fcf";
 const DSR_POT_CONTRACT = "0x197e90f9fad81970ba7976f33cbd77088e5d7cf7"
 const ticker = process.argv.indexOf('-testnet') > -1 ? "VRSCTEST" : "VRSC";
+// DAI i-address (hex) whose custody ledger burnFees measures the DSR against.
+const DAI_IADDRESS = ticker === "VRSC" ? "0x8b72F1c2D326d376aDd46698E385Cf624f0CA1dA" : "0xcce5d18f305474f1e0e0ec1c507d8c85e7315fdf";
+const SATS_TO_WEI = "10000000000";
 const settings = confFile.loadConfFile(ticker);
 const { exit } = require('process');
 const web3 = new Web3(new Web3.providers.WebsocketProvider(settings.ethnode));
@@ -19,7 +22,16 @@ const CoinGeckoETH = 'https://api.coingecko.com/api/v3/coins/ethereum'
 
 const main = async () => {
 
-    const verusDAIHoldings = await delegatorContract.methods.claimableFees(VDXF_SYSTEM_DAI_HOLDINGS).call();
+    // burnFees burns the DAI the DSR holds above the DAI custody ledger (what Verus can claim), not above
+    // VDXF_SYSTEM_DAI_HOLDINGS. The two should match; a difference means the DAI accounting has drifted.
+    const daiMapping = await delegatorContract.methods.verusToERC20mapping(DAI_IADDRESS).call();
+    const verusDAIOwed = new web3.utils.toBN(daiMapping.tokenIndex).mul(new web3.utils.toBN(SATS_TO_WEI));
+    const recordedHoldings = await delegatorContract.methods.claimableFees(VDXF_SYSTEM_DAI_HOLDINGS).call();
+    if (!verusDAIOwed.eq(new web3.utils.toBN(recordedHoldings))) {
+        log("Note: DAI ledger", web3.utils.fromWei(verusDAIOwed, "ether"), "DAI differs from recorded DAI holdings",
+            web3.utils.fromWei(recordedHoldings, "ether"), "DAI");
+    }
+    const verusDAIHoldings = verusDAIOwed;
     const verusDAIDSRSupply = await delegatorContract.methods.claimableFees(VDXFID_DAI_DSR_SUPPLY).call();
     const chi = await daiPotContractInstance.methods.chi().call();
 
