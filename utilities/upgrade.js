@@ -6,6 +6,9 @@ const bitGoUTXO = require('bitgo-utxo-lib');
 const upgradeContracts = (process.argv.indexOf('-upgradecontracts') > -1);
 const revoke = (process.argv.indexOf('-revoke') > -1);
 const recover = (process.argv.indexOf('-recover') > -1);
+// Contracts before commit 4981968 (Jun 2026) signed: main, recovery, type, salt.
+// Current contracts sign: type, main, recovery, salt.
+const legacyRecover = (process.argv.indexOf('-legacyrecover') > -1);
 const recovermultisig = (process.argv.indexOf('-recovermultisig') > -1);
 const revokemultisig = (process.argv.indexOf('-revokemultisig') > -1);
 const getContractHash = (process.argv.indexOf('-getcontracthash') > -1);
@@ -455,13 +458,15 @@ const recoverID = async() => {
         let outBuffer = Buffer.alloc(1);
         outBuffer.writeUInt8(TYPE_RECOVER);
 
-        let serialized = Buffer.from('');
-        serialized = Buffer.concat([
-            outBuffer,
-            Buffer.from(util.removeHexLeader(addresses[1]), "Hex"), 
-            Buffer.from(util.removeHexLeader(addresses[2]), "Hex"), 
-            randomBuf ])
+        const mainAddrBuf = Buffer.from(util.removeHexLeader(addresses[1]), "Hex");
+        const recoveryAddrBuf = Buffer.from(util.removeHexLeader(addresses[2]), "Hex");
 
+        // Must match the contract's abi.encodePacked(...) byte for byte; it is signed as lowercase hex without 0x.
+        const serialized = legacyRecover
+            ? Buffer.concat([mainAddrBuf, recoveryAddrBuf, outBuffer, randomBuf])
+            : Buffer.concat([outBuffer, mainAddrBuf, recoveryAddrBuf, randomBuf]);
+
+        console.log("Recover message layout: " + (legacyRecover ? "legacy (main, recovery, type, salt)" : "current (type, main, recovery, salt)"));
         const signature = await getSig([signatureAddress, serialized.toString('Hex').toLowerCase()])
         const buffer = Buffer.from(signature, 'base64');
         
@@ -479,7 +484,8 @@ const recoverID = async() => {
 
         const revokeTupleSerialized = createRevokeTuple(addresses, util.addHexPrefix(randomBuf.toString('Hex')), { _vs: vVal, _rs: rVal, _ss: sVal});
 
-        await delegatorContract.methods.recoverWithRecoveryAddress(revokeTupleSerialized).call();
+        // Dry run first so a signature/layout mismatch fails here instead of costing gas on a reverted tx.
+        await delegatorContract.methods.recoverWithRecoveryAddress(revokeTupleSerialized).call({ from: account.address });
         const revv2 = verifyTransactionReceipt(
             await delegatorContract.methods.recoverWithRecoveryAddress(revokeTupleSerialized).send({ from: account.address, gas: maxGas }),
             "Recovery"

@@ -237,6 +237,14 @@ function isBareRevertError(error) {
         message.endsWith('vm exception while processing transaction: revert');
 }
 
+// The node refused an eth_call for the amount of work or data in it. The delegator's delegatecalls turn running out of
+// gas inside the view into a revert without data, so a bare revert counts too.
+function isRangeTooLargeError(error) {
+    return isBareRevertError(error) ||
+        /out of gas|gas required exceeds|gas limit|gas cap|response (size|is too|too)|too large|execution (timeout|aborted)|query timeout/i
+            .test(errorMessage(error, ''));
+}
+
 function isBestForksEndError(error, forkIndex) {
     if (isArrayBoundsError(error)) {
         return true;
@@ -249,6 +257,7 @@ function isBestForksEndError(error, forkIndex) {
 const PRIORITY_FEE_FLOOR_WEI = BigInt(1000000000); // 1 gwei tip so transactions are always includable
 const BASE_FEE_HEADROOM_PERCENT = 200;
 const MUTATOR_HASH_DEADLINE_MS = 40000;            // max wait for a broadcast tx hash before giving up
+const VOTE_STATE_READ_TIMEOUT_MS = 30000;          // max wait for the pending import read before a vote
 const MUTATOR_RECEIPT_TRACK_MS = 15 * 60 * 1000;   // max time an in-flight guard is held waiting on a receipt
 
 // Get EIP-1559 fee fields based on latest block gas utilization
@@ -665,6 +674,16 @@ async function getPendingImportsForDaemon() {
             continue;
         }
 
+        // ethers reports some decoding errors (a launch name that isn't valid UTF-8) only when the field is read, so the
+        // outputs need the same isolation as the decode above.
+        let outputs;
+        try {
+            outputs = buildPendingImportOutputs(pendingImport);
+        } catch (error) {
+            log("getPendingImportsForDaemon: skipping pending import with unreadable outputs " + importTxid + ": " + errorMessage(error));
+            continue;
+        }
+
         const recordFields = {
             status,
             exportTxid: util.removeHexLeader(pendingImport.importTxid).reversebytes(),
@@ -672,7 +691,7 @@ async function getPendingImportsForDaemon() {
             notarizationTxid: util.removeHexLeader(pendingImport.confirmedNotarizationTxid).reversebytes(),
             notarizationN: Number(pendingImport.confirmedNotarizationN.toString()),
             submittedat: submittedAt,
-            outputs: buildPendingImportOutputs(pendingImport)
+            outputs
         };
 
         const fields = InteractorConfig.embedded ? recordFields :
@@ -753,8 +772,11 @@ async function buildPendingImportState(importTxid, notaries, nowTs) {
     }
 
     let pendingImport;
+    let outputs;
     try {
         [pendingImport] = abiCoder.decode([PENDING_IMPORT_TUPLE], pendingBytes);
+        // ethers reports a launch name that isn't valid UTF-8 only when it is read, so read the outputs here too
+        outputs = buildPendingImportOutputs(pendingImport);
     } catch (error) {
         return {
             exporttxid: util.removeHexLeader(importTxid).reversebytes(),
@@ -810,7 +832,7 @@ async function buildPendingImportState(importTxid, notaries, nowTs) {
         acceptedby: acceptance.voters,
         rejectedby: rejection.voters,
         ivoted: hasVoteInBitmap(approveBytes, cachedNotaryIndex) || hasVoteInBitmap(rejectBytes, cachedNotaryIndex),
-        outputs: buildPendingImportOutputs(pendingImport)
+        outputs
     };
 }
 
@@ -911,7 +933,13 @@ async function disconnectProviderSocket() {
 exports.end = clearInitializationState;
 
 // for unit tests
-exports._internal = { guardSubscription, isValidBlockHeader, readPendingImportState };
+exports._internal = {
+    guardSubscription, isValidBlockHeader, readPendingImportState, getReadyExportsPrefix, getPendingImportsForDaemon,
+    buildPendingImportState,
+    setState(state) {
+        ({ delegatorContract, web3, account, noaccount, settings } = { delegatorContract, web3, account, noaccount, settings, ...state });
+    },
+};
 
 exports.web3status = async () => {
     let websocketOk = false;
@@ -1407,10 +1435,15 @@ async function restoreProviderSocket() {
 }
 
 /** core functions */
-const timeoutCheck = (prom, time) => Promise.race([
-    prom,
-    new Promise((_resolve, reject) => setTimeout(() => reject(new Error(`Operation timed out after ${time}ms`)), time))
-]);
+const timeoutCheck = (prom, time) => {
+    let timer;
+    return Promise.race([
+        prom,
+        new Promise((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`Operation timed out after ${time}ms`)), time);
+        })
+    ]).finally(() => clearTimeout(timer));
+};
 
 async function isProviderSocketOnline() {
   let online = false;
@@ -1577,20 +1610,44 @@ const EXPORT_RANGE_WINDOW_BLOCKS = 100;
 // every retry. verusd imports the sets in order, so a prefix always makes progress. startHeight is the start of the set
 // verusd has already imported (ending at importedEndHeight), which is always in the window and gets dropped by verusd,
 // so the window grows until it finds a set ending after importedEndHeight or covers the whole range, in which case the
-// last call is the same as one call over the whole range.
+// last call is the same as one call over the whole range. A range the node refuses for its size is bisected, always from
+// the same start, so what is returned is still the next sets in order with none skipped.
 async function getReadyExportsPrefix(startHeight, endHeight, importedEndHeight) {
     const start = Number(startHeight);
     const end = Number(endHeight);
     const importedEnd = Number(importedEndHeight);
     let window = EXPORT_RANGE_WINDOW_BLOCKS;
+    let readableEnd = start;    // highest range end known to hold no set after importedEndHeight
+    let refusedEnd = null;      // lowest range end the node has refused
+    let rangeEnd = Math.min(end, start + window);
 
     while (true) {
-        const rangeEnd = Math.min(end, start + window);
-        const sets = await delegatorContract.methods.getReadyExportsByRange(startHeight, rangeEnd).call();
-        if (sets.some(set => Number(set.endHeight) > importedEnd) || rangeEnd >= end) {
-            return sets.slice(0, EXPORT_SETS_PER_CALL);
+        let sets;
+        try {
+            sets = await delegatorContract.methods.getReadyExportsByRange(startHeight, rangeEnd).call();
+        } catch (error) {
+            if (!isRangeTooLargeError(error)) throw error;
+            refusedEnd = rangeEnd;
         }
-        window *= 2;
+
+        if (sets) {
+            if (sets.some(set => Number(set.endHeight) > importedEnd) || rangeEnd >= end) {
+                return sets.slice(0, EXPORT_SETS_PER_CALL);
+            }
+            readableEnd = rangeEnd;
+        }
+
+        if (refusedEnd === null) {
+            window *= 2;
+            rangeEnd = Math.min(end, start + window);
+            continue;
+        }
+
+        rangeEnd = Math.floor((readableEnd + refusedEnd) / 2);
+        if (rangeEnd <= readableEnd) {
+            throw new Error("getReadyExportsByRange: the node refuses blocks " + start + " to " + refusedEnd +
+                ", the smallest range holding the next export after " + importedEnd + "; its eth_call gas or response limit may be too low");
+        }
     }
 }
 
@@ -2507,24 +2564,27 @@ exports.approveOrRejectAcceptedImport = async(params) => {
             return { result: { error: true, retryable: true, message: "Import vote already in progress" } };
         }
 
-        // Once an import is released or rejected the contract refuses every vote, so don't send one.
-        const pendingBytes = await delegatorContract.methods.storageGlobal(computePendingImportKey(importTxid)).call();
-        if (!pendingBytes || pendingBytes === '0x') {
-            return { result: { error: true, message: "No pending import found for txid" } };
-        }
-        const importState = readPendingImportState(pendingBytes);
-        if (importState !== IMPORT_STATE_PENDING) {
-            log("approveOrRejectAcceptedImport: import " + importTxid + " is no longer pending (state " + importState + "), not voting");
-            return { result: { error: true, message: "Import is no longer pending (state " + importState + ")" } };
-        }
-
-        const votePayload = abi.encodeParameters(['bytes32', 'bool'], [importTxid, approve]);
-        const vote = delegatorContract.methods.setVerusData(votePayload, 'approveOrRejectAcceptedImport');
-
+        // Taken before the first await, so a retry that arrives while the read below is slow cannot send a second vote.
         inFlightVotes.add(voteIdentity);
         // The guard is released by sendTransaction once the receipt arrives; otherwise here.
         let releaseGuardHere = true;
         try {
+            // Once an import is released or rejected the contract refuses every vote, so don't send one.
+            // The provider has no request timeout of its own, and a reply that never comes must not hold the guard.
+            const pendingBytes = await timeoutCheck(
+                delegatorContract.methods.storageGlobal(computePendingImportKey(importTxid)).call(), VOTE_STATE_READ_TIMEOUT_MS);
+            if (!pendingBytes || pendingBytes === '0x') {
+                return { result: { error: true, message: "No pending import found for txid" } };
+            }
+            const importState = readPendingImportState(pendingBytes);
+            if (importState !== IMPORT_STATE_PENDING) {
+                log("approveOrRejectAcceptedImport: import " + importTxid + " is no longer pending (state " + importState + "), not voting");
+                return { result: { error: true, message: "Import is no longer pending (state " + importState + ")" } };
+            }
+
+            const votePayload = abi.encodeParameters(['bytes32', 'bool'], [importTxid, approve]);
+            const vote = delegatorContract.methods.setVerusData(votePayload, 'approveOrRejectAcceptedImport');
+
             await vote.call({ from: account.address });
 
             const submitImportMaxGas = await getImportGasLimit();
